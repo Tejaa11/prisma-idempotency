@@ -4,12 +4,30 @@ import type { IdempotencyErrorCode, IdempotencyOptions, IdempotencyRow } from '.
 
 const HOUR_MS = 60 * 60 * 1000;
 const DEFAULT_KEY_PATTERN = /^[A-Za-z0-9_:.-]{1,255}$/;
+const MAX_WRITE_ATTEMPTS = 6;
 const DEFAULT_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
+
+function hasCode(error: unknown, code: string): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === code;
+}
 
 function isUniqueViolation(error: unknown): boolean {
   // Prisma signals a unique-constraint violation with code P2002. We check the code instead of
   // `instanceof Prisma.PrismaClientKnownRequestError` so this package needs no @prisma/client import.
-  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'P2002';
+  return hasCode(error, 'P2002');
+}
+
+/** Retries a write that the database rolled back because of a deadlock or write conflict (P2034). */
+async function retryOnConflict<T>(write: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await write();
+    } catch (error) {
+      if (attempt === MAX_WRITE_ATTEMPTS || !hasCode(error, 'P2034')) throw error;
+      // Random delay, so requests that collided do not collide again.
+      await new Promise((resolve) => setTimeout(resolve, Math.random() * 20 * attempt));
+    }
+  }
 }
 
 /**
@@ -69,52 +87,56 @@ export function idempotency(options: IdempotencyOptions): RequestHandler {
       const requestHash = hashRequest(req.method, req.originalUrl, req.body);
       const leaseExpiresAt = new Date(Date.now() + processingLeaseMs);
 
-      const claim = (): Promise<unknown> =>
-        delegate.create({
-          data: {
-            key: storageKey,
-            scope: callerScope,
-            requestHash,
-            status: 'processing',
-            responseStatus: null,
-            responseBody: null,
-            responseContentType: null,
-            expiresAt: leaseExpiresAt,
-          },
-        });
+      /** Inserts the claim. Returns false if the key is already taken; other database errors are thrown. */
+      const tryClaim = async (): Promise<boolean> => {
+        try {
+          await retryOnConflict(() =>
+            delegate.create({
+              data: {
+                key: storageKey,
+                scope: callerScope,
+                requestHash,
+                status: 'processing',
+                responseStatus: null,
+                responseBody: null,
+                responseContentType: null,
+                expiresAt: leaseExpiresAt,
+              },
+            }),
+          );
+          return true;
+        } catch (error) {
+          if (isUniqueViolation(error)) return false;
+          throw error;
+        }
+      };
 
-      let claimed = false;
-      try {
-        await claim();
-        claimed = true;
-      } catch (error) {
-        if (!isUniqueViolation(error)) throw error; // a real DB failure, not a duplicate
-      }
+      let claimed = await tryClaim();
 
       if (!claimed) {
         let existing = await delegate.findUnique({ where: { key: storageKey } });
+        if (existing && existing.status === 'completed' && existing.expiresAt.getTime() <= Date.now()) {
+          // A completed record past its TTL is treated as absent. The filter cannot match a newer claim.
+          await retryOnConflict(() =>
+            delegate.deleteMany({
+              where: { key: storageKey, status: 'completed', expiresAt: { lte: new Date() } },
+            }),
+          );
+          existing = null;
+        }
         if (!existing) {
-          // Row vanished (expired and cleaned up) between the failed insert and the lookup: try once more.
-          await claim();
-          claimed = true;
-        } else if (existing.expiresAt.getTime() <= Date.now() && existing.status === 'completed') {
-          // A completed record past its TTL is treated as absent and is replaced atomically.
-          const removed = await delegate.deleteMany({
-            where: { key: storageKey, status: 'completed', expiresAt: { lte: new Date() } },
-          });
-          if (removed.count > 0) {
-            await claim();
-            claimed = true;
-          } else {
-            existing = await delegate.findUnique({ where: { key: storageKey } });
-          }
+          // Several requests can get here at once; the unique constraint still lets only one through.
+          claimed = await tryClaim();
+          if (!claimed) existing = await delegate.findUnique({ where: { key: storageKey } });
         }
 
         if (!claimed) {
           if (!existing) {
             return fail(res, 409, 'REQUEST_IN_PROGRESS', 'This request is still being processed - retry shortly.');
           }
-          if (existing.requestHash !== requestHash) {
+          // MySQL compares strings case-insensitively by default, so the row found may belong to another
+          // scope or key that differs only by case. Never replay it.
+          if (existing.key !== storageKey || existing.requestHash !== requestHash) {
             return fail(res, 422, 'IDEMPOTENCY_KEY_REUSE', 'This key was already used for a different request.');
           }
           if (existing.status === 'completed') return replay(res, existing);
@@ -133,10 +155,13 @@ export function idempotency(options: IdempotencyOptions): RequestHandler {
             );
           }
           // reclaim: atomically take over the expired lease.
-          const taken = await delegate.updateMany({
-            where: { key: storageKey, status: 'processing', expiresAt: existing.expiresAt },
-            data: { expiresAt: leaseExpiresAt, requestHash },
-          });
+          const staleExpiresAt = existing.expiresAt;
+          const taken = await retryOnConflict(() =>
+            delegate.updateMany({
+              where: { key: storageKey, status: 'processing', expiresAt: staleExpiresAt },
+              data: { expiresAt: leaseExpiresAt, requestHash },
+            }),
+          );
           if (taken.count === 0) {
             return fail(res, 409, 'REQUEST_IN_PROGRESS', 'This request is still being processed - retry shortly.');
           }
@@ -155,23 +180,41 @@ export function idempotency(options: IdempotencyOptions): RequestHandler {
         return originalSend(body as never);
       }) as Response['send'];
 
-      res.on('finish', () => {
+      let persisted = false;
+      const persistOutcome = (): void => {
+        if (persisted) return;
+        persisted = true;
         const where = { key: storageKey, requestHash, status: 'processing', expiresAt: leaseExpiresAt };
-        const persist =
-          res.statusCode >= 500
-            ? // Server errors are not remembered: release the claim so the client's retry runs again.
-              delegate.deleteMany({ where })
-            : delegate.updateMany({
-                where,
-                data: {
-                  status: 'completed',
-                  responseStatus: res.statusCode,
-                  responseBody: capturedBody ?? '',
-                  responseContentType: (res.getHeader('content-type') as string | undefined) ?? null,
-                  expiresAt: new Date(Date.now() + ttlMs),
-                },
-              });
-        persist.catch(onPersistError);
+        // Read the response now; a retried write must not depend on its later state.
+        const data = {
+          status: 'completed',
+          responseStatus: res.statusCode,
+          responseBody: capturedBody ?? '',
+          responseContentType: (res.getHeader('content-type') as string | undefined) ?? null,
+          expiresAt: new Date(Date.now() + ttlMs),
+        };
+        // Server errors are not remembered: release the claim so the client's retry runs again.
+        const release = res.statusCode >= 500;
+        retryOnConflict(() =>
+          release ? delegate.deleteMany({ where }) : delegate.updateMany({ where, data }),
+        ).catch(onPersistError);
+      };
+
+      // 'finish' never fires if the client has disconnected, but once the handler ends the response its
+      // outcome is known, so save it: that client is the one most likely to retry.
+      let ended = false;
+      let closed = false;
+      const originalEnd = res.end.bind(res) as (...args: unknown[]) => Response;
+      res.end = ((...args: unknown[]) => {
+        const result = originalEnd(...args);
+        ended = true;
+        if (closed || req.socket?.destroyed) persistOutcome();
+        return result;
+      }) as Response['end'];
+      res.on('finish', persistOutcome);
+      res.on('close', () => {
+        closed = true;
+        if (ended) persistOutcome();
       });
 
       return next();
